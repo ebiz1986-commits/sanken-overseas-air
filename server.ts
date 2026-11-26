@@ -858,8 +858,8 @@ async function seedDatabaseIfEmpty() {
     { email: "sadmin@sanken.com", role: "SADMIN", full_name: "Super Admin" }
   ];
 
-  const passwordHash = bcrypt.hashSync("Welcome123!", 10);
-  
+  const passwordHash = await bcrypt.hash("Welcome123!", 10);
+
   // Convert legacy HR if any
   const hrSnap = await fdb.collection('users').where('email', '==', 'hr@sanken.com').limit(1).get();
   if (!hrSnap.empty) {
@@ -877,7 +877,9 @@ async function seedDatabaseIfEmpty() {
     });
   }
 
-  for (const du of defaultUsers) {
+  // Reconcile the default users concurrently rather than one blocking round-trip
+  // at a time — this is pure cold-start overhead and the accounts are independent.
+  await Promise.all(defaultUsers.map(async (du) => {
     const userSnap = await fdb.collection('users').where('email', '==', du.email).limit(1).get();
     if (userSnap.empty) {
       console.log(`[Seed] Creating missing user: ${du.email}`);
@@ -898,18 +900,19 @@ async function seedDatabaseIfEmpty() {
         await fdb.collection('users').doc(userDoc.id).update({ role: du.role });
       }
     }
-  }
+  }));
 
-  // Seed some projects if empty
-  const projectsSnap = await fdb.collection('projects').limit(1).get();
-  if (projectsSnap.empty) {
+  // The projects and options seed checks are independent of each other, so run
+  // them in parallel too.
+  const seedProjects = async () => {
+    const projectsSnap = await fdb.collection('projects').limit(1).get();
+    if (!projectsSnap.empty) return;
     const projects = [
       { name: "Maldives Resort Proj", budget_allocated: 50000 },
       { name: "Dubai Expo Pavilion", budget_allocated: 120000 },
       { name: "Seychelles Airport", budget_allocated: 75000 }
     ];
-
-    for (const p of projects) {
+    await Promise.all(projects.map(async (p) => {
       const id = "PROJ-" + crypto.randomUUID();
       await fdb.collection('projects').doc(id).set({
         ...p,
@@ -918,12 +921,12 @@ async function seedDatabaseIfEmpty() {
         country: "Regional",
         created_at: admin.firestore.FieldValue.serverTimestamp()
       });
-    }
-  }
+    }));
+  };
 
-  // Seed some options if empty
-  const optionsSnap = await fdb.collection('options').limit(1).get();
-  if (optionsSnap.empty) {
+  const seedOptions = async () => {
+    const optionsSnap = await fdb.collection('options').limit(1).get();
+    if (!optionsSnap.empty) return;
     const options = [
       { category: 'JOB_CATEGORY', value: 'Engineer' },
       { category: 'JOB_CATEGORY', value: 'Foreman' },
@@ -932,12 +935,13 @@ async function seedDatabaseIfEmpty() {
       { category: 'TICKET_TYPE', value: 'RETURN' },
       { category: 'CURRENCY', value: 'USD' }
     ];
-
-    for (const o of options) {
+    await Promise.all(options.map(async (o) => {
       const id = crypto.randomUUID();
       await fdb.collection('options').doc(id).set({ ...o, id });
-    }
-  }
+    }));
+  };
+
+  await Promise.all([seedProjects(), seedOptions()]);
 
   console.log('[Seed] Seeding and migration checks completed!');
 }
@@ -975,7 +979,8 @@ app.post("/api/auth/login", loginRateLimit, async (req, res) => {
     const data = loginSchema.parse(req.body);
     const emailLower = data.email.toLowerCase();
 
-    // Robust self-healing for default accounts
+    // Default accounts that can be self-healed by logging in with the default
+    // password (recreated if missing, repaired if the stored hash/role drifted).
     const defaults: Record<string, { role: string; fullName: string }> = {
       "admin1@sanken.com": { role: "ADMIN1", fullName: "Admin 1" },
       "agent@sanken.com": { role: "AGENT", fullName: "Travel Agent" },
@@ -983,48 +988,67 @@ app.post("/api/auth/login", loginRateLimit, async (req, res) => {
       "admin@sanken.com": { role: "ADMIN", fullName: "System Admin" },
       "sadmin@sanken.com": { role: "SADMIN", fullName: "Super Admin" }
     };
+    const isDefaultLogin = !!defaults[emailLower] && data.password === "Welcome123!";
 
-    if (defaults[emailLower] && data.password === "Welcome123!") {
-      const defaultUser = defaults[emailLower];
-      const userSnap = await fdb.collection('users').where('email', '==', emailLower).limit(1).get();
-      const passwordHash = bcrypt.hashSync("Welcome123!", 10);
-      
-      if (userSnap.empty) {
-        const id = crypto.randomUUID();
-        await fdb.collection('users').doc(id).set({
-          email: emailLower,
-          role: defaultUser.role,
-          full_name: defaultUser.fullName,
-          id,
-          password_hash: passwordHash,
-          is_active: true,
-          must_change_password: true,
-          created_at: admin.firestore.FieldValue.serverTimestamp()
-        });
-      } else {
-        const userDoc = userSnap.docs[0];
-        const currentData = userDoc.data();
-        if (currentData.role !== defaultUser.role || !bcrypt.compareSync("Welcome123!", currentData.password_hash)) {
-          await fdb.collection('users').doc(userDoc.id).update({
-            role: defaultUser.role,
-            password_hash: passwordHash
-          });
-        }
-      }
-    }
-
+    // Single read for the user (previously this collection was queried twice per
+    // login). The query result is cached by the Firestore layer.
     const usersSnap = await fdb.collection('users').where('email', '==', emailLower).limit(1).get();
-    
-    if (usersSnap.empty) {
+    let userDocId: string | null = usersSnap.empty ? null : usersSnap.docs[0].id;
+    let user: any = usersSnap.empty ? null : usersSnap.docs[0].data();
+
+    // Recreate a missing default account. The costly bcrypt hash only runs when we
+    // actually write — not on every login as before.
+    if (isDefaultLogin && !user) {
+      const defaultUser = defaults[emailLower];
+      const id = crypto.randomUUID();
+      const passwordHash = await bcrypt.hash("Welcome123!", 10);
+      user = {
+        email: emailLower,
+        role: defaultUser.role,
+        full_name: defaultUser.fullName,
+        id,
+        password_hash: passwordHash,
+        is_active: true,
+        must_change_password: true,
+        created_at: admin.firestore.FieldValue.serverTimestamp()
+      };
+      await fdb.collection('users').doc(id).set(user);
+      userDocId = id;
+    }
+
+    if (!user) {
       return res.status(401).json({ detail: "Invalid email or password. Please try again." });
     }
-    
-    const user = usersSnap.docs[0].data();
-    
-    if (!bcrypt.compareSync(data.password, user.password_hash)) {
+
+    // Verify the password once, asynchronously so it does not block the event loop
+    // (bcryptjs is pure-JS; the sync variant stalls every other in-flight request).
+    let passwordMatches = await bcrypt.compare(data.password, user.password_hash);
+
+    // Self-heal a corrupted/rotated hash on a default account: the default
+    // credentials were supplied but the stored hash rejected them. Only now (the
+    // rare failure path) do we pay for a hash + write.
+    if (!passwordMatches && isDefaultLogin && userDocId) {
+      const passwordHash = await bcrypt.hash("Welcome123!", 10);
+      await fdb.collection('users').doc(userDocId).update({
+        role: defaults[emailLower].role,
+        password_hash: passwordHash
+      });
+      user.password_hash = passwordHash;
+      user.role = defaults[emailLower].role;
+      passwordMatches = true;
+    }
+
+    if (!passwordMatches) {
       return res.status(401).json({ detail: "Invalid email or password. Please try again." });
     }
-    
+
+    // Repair a drifted role on a default account. This is a cheap string compare
+    // and only writes when the role is actually wrong — no bcrypt involved.
+    if (isDefaultLogin && userDocId && user.role !== defaults[emailLower].role) {
+      await fdb.collection('users').doc(userDocId).update({ role: defaults[emailLower].role });
+      user.role = defaults[emailLower].role;
+    }
+
     loginAttempts.delete(emailLower);
 
     const token = jwt.sign({ sub: user.id, role: user.role }, SECRET_KEY, { expiresIn: '24h' });
@@ -1059,11 +1083,11 @@ app.post("/api/auth/change-password", authenticateToken, async (req: any, res: a
     if (!userDoc.exists) return res.status(404).json({ detail: "User not found." });
     const user = userDoc.data();
     
-    if (!bcrypt.compareSync(data.current_password, user?.password_hash)) {
+    if (!(await bcrypt.compare(data.current_password, user?.password_hash))) {
       return res.status(400).json({ detail: "Current password is incorrect." });
     }
-    
-    const hash = bcrypt.hashSync(data.new_password, 10);
+
+    const hash = await bcrypt.hash(data.new_password, 10);
     await fdb.collection('users').doc(req.user.sub).update({
       password_hash: hash,
       must_change_password: false
@@ -2504,7 +2528,7 @@ app.post("/api/users", authenticateToken, async (req: any, res: any) => {
       if (adminUserData.role !== 'ADMIN') {
         return res.status(403).json({ detail: "Unauthorized: The provided credentials do not belong to a Master Admin." });
       }
-      const isMatch = bcrypt.compareSync(admin_password, adminUserData.password_hash);
+      const isMatch = await bcrypt.compare(admin_password, adminUserData.password_hash);
       if (!isMatch) {
          return res.status(401).json({ detail: "Invalid Admin password." });
       }
@@ -2529,7 +2553,7 @@ app.post("/api/users", authenticateToken, async (req: any, res: any) => {
     }
 
     const id = crypto.randomUUID();
-    const hash = bcrypt.hashSync(password, 10);
+    const hash = await bcrypt.hash(password, 10);
     await fdb.collection('users').doc(id).set({
       id, email: emailLower, full_name, role, password_hash: hash, is_active: true
     });
