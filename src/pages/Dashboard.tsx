@@ -5692,8 +5692,12 @@ export default function Dashboard() {
                                             </td>
                                             {canEditTickets && (
                                               <td className="px-3 py-2.5 text-right">
-                                                {t.stage3_completed ? (
-                                                  <span className="text-[9px] font-bold text-slate-400 uppercase tracking-wider" title="Completed tickets must be reopened via Admin Settings before editing">Locked</span>
+                                                {(() => {
+                                                  const src = tickets.find(x => x.id === t.id) || t;
+                                                  const poLocked = !!(src.po_number && String(src.po_number).trim()) || src.po_status === 'payment done';
+                                                  return src.stage3_completed || poLocked;
+                                                })() ? (
+                                                  <span className="text-[9px] font-bold text-slate-400 uppercase tracking-wider" title="Locked: PO assigned or ticket completed">🔒 Locked</span>
                                                 ) : (
                                                   <button
                                                     type="button"
