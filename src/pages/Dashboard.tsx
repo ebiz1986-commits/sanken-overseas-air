@@ -3,12 +3,13 @@ import api from '../api';
 import toast from 'react-hot-toast';
 import { PieChart, Pie, Cell, ResponsiveContainer, Tooltip as RechartsTooltip, BarChart, Bar, XAxis, YAxis, CartesianGrid, Legend, LineChart, Line, AreaChart, Area } from 'recharts';
 import { useAuthStore } from '../store';
-import { LogOut, Plus, Search, Download, AlertCircle, AlertTriangle, X, Upload, Image, Eye, Trash2, LayoutGrid, List, FileText, File, ExternalLink, ChevronDown, ChevronUp, Users, Award, TrendingUp, SlidersHorizontal, RefreshCw, Calendar, Plane } from 'lucide-react';
+import { LogOut, Plus, Search, Download, AlertCircle, AlertTriangle, X, Upload, Image, Eye, Trash2, LayoutGrid, List, FileText, File, ExternalLink, ChevronDown, ChevronUp, Users, Award, TrendingUp, SlidersHorizontal, RefreshCw, Calendar, Plane, Pencil } from 'lucide-react';
 import { motion } from 'motion/react';
 import { useNavigate, Navigate } from 'react-router-dom';
 import { format } from 'date-fns';
 import NewTicketModal from '../components/NewTicketModal';
 import UpdateFlightStatusModal from '../components/UpdateFlightStatusModal';
+import EditStage1Modal from '../components/EditStage1Modal';
 import ConfirmationModal from '../components/ConfirmationModal';
 import PoStatusDashboard from '../components/PoStatusDashboard';
 import DonutChart from '../components/DonutChart';
@@ -309,6 +310,8 @@ export default function Dashboard() {
   const fetchIdRef = useRef(0);
   const [loading, setLoading] = useState(true);
   const [flightUpdateTicket, setFlightUpdateTicket] = useState<any>(null);
+  const [editTicket, setEditTicket] = useState<any>(null);
+  const canEditTickets = role === 'ADMIN1' || role === 'ADMIN' || role === 'FINANCE';
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [agentFilter, setAgentFilter] = useState('ALL');
   const [ticketTypeFilter, setTicketTypeFilter] = useState('ALL');
@@ -5579,6 +5582,9 @@ export default function Dashboard() {
                                        <th className="px-3 py-2 text-[10px] font-bold text-slate-500 uppercase tracking-wider font-sans">Cost Allocation</th>
                                        <th className="px-3 py-2 text-[10px] font-bold text-slate-500 uppercase tracking-wider font-sans">Cost</th>
                                        <th className="px-3 py-2 text-[10px] font-bold text-slate-500 uppercase tracking-wider font-sans">Status Details</th>
+                                       {canEditTickets && (
+                                         <th className="px-3 py-2 text-[10px] font-bold text-slate-500 uppercase tracking-wider font-sans text-right">Actions</th>
+                                       )}
                                      </tr>
                                    </thead>
                                    <tbody className="divide-y divide-slate-200/30">
@@ -5684,6 +5690,26 @@ export default function Dashboard() {
                                                 </span>
                                               </div>
                                             </td>
+                                            {canEditTickets && (
+                                              <td className="px-3 py-2.5 text-right">
+                                                {t.stage3_completed ? (
+                                                  <span className="text-[9px] font-bold text-slate-400 uppercase tracking-wider" title="Completed tickets must be reopened via Admin Settings before editing">Locked</span>
+                                                ) : (
+                                                  <button
+                                                    type="button"
+                                                    onClick={(e) => {
+                                                      e.stopPropagation();
+                                                      setEditTicket(tickets.find(x => x.id === t.id) || t);
+                                                    }}
+                                                    className="inline-flex items-center gap-1 text-[10.5px] font-bold text-sky-700 bg-sky-50 hover:bg-sky-100 border border-sky-200 px-2 py-1 rounded-lg transition-colors"
+                                                    title="Edit passenger / ticket details"
+                                                  >
+                                                    <Pencil className="w-3 h-3" />
+                                                    Edit
+                                                  </button>
+                                                )}
+                                              </td>
+                                            )}
                                           </tr>
                                         );
                                       })}
@@ -5704,6 +5730,20 @@ export default function Dashboard() {
         })()}
 
       </main>
+
+      {editTicket && (
+        <EditStage1Modal
+          isOpen={true}
+          ticket={editTicket}
+          projects={projects}
+          tickets={tickets}
+          onClose={() => setEditTicket(null)}
+          onSuccess={() => {
+            setEditTicket(null);
+            fetchData();
+          }}
+        />
+      )}
 
       <UpdateFlightStatusModal
         isOpen={flightUpdateTicket !== null}
